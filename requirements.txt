@@ -1,0 +1,16 @@
+pymupdf
+python-docx
+pytesseract
+pillow
+faster-whisper
+av<19
+piper-tts
+langchain-text-splitters
+rank-bm25
+sentence-transformers
+chromadb
+ollama
+streamlit
+streamlit-mic-recorder
+numpy
+python-dotenv

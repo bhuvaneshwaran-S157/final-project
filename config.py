@@ -22,6 +22,10 @@ CHUNK_OVERLAP: int = 80
 # --- Vector store ---
 CHROMA_DB_PATH: str = "./data/chroma_db"
 
+# --- Document versioning ---
+VERSIONS_DIR: str = os.getenv("VERSIONS_DIR", "./data/versions")
+VERSION_REGISTRY_DB: str = os.getenv("VERSION_REGISTRY_DB", "./data/version_registry.db")
+
 # --- Retrieval ---
 TOP_K: int = 5
 SUMMARY_TOP_K: int = 50  # chunks retrieved when a summary query is detected

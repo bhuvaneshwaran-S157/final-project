@@ -104,6 +104,40 @@ class TestDocumentVersionRegistry(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.registry.register_document(empty_pdf)
 
+    def test_doc_id_normalization_across_operations(self) -> None:
+        src = self._write_sample("Policy.PDF", b"%PDF-1.4\ncase-test\n")
+        rec = self.registry.register_document(src)
+        self.assertEqual(rec["doc_id"], "policy.pdf")
+
+        # Mixed-case & whitespace lookups must resolve the same document
+        latest = self.registry.get_latest_version("  Policy.PDF ")
+        self.assertIsNotNone(latest)
+        self.assertEqual(latest["version"], 1)
+
+        v1 = self.registry.get_version("POLICY.PDF", 1)
+        self.assertIsNotNone(v1)
+        self.assertEqual(v1["sha256_hash"], rec["sha256_hash"])
+
+        versions = self.registry.list_versions(" Policy.pdf ")
+        self.assertEqual(len(versions), 1)
+
+    def test_persistence_across_registry_reinstantiation(self) -> None:
+        db_path = self.root / "version_registry.db"
+        versions_dir = self.root / "versions"
+
+        v1_src = self._write_sample("charter_v1.pdf", b"%PDF-1.4\nv1\n")
+        v2_src = self._write_sample("charter_v2.pdf", b"%PDF-1.4\nv2\n")
+        self.registry.register_document(v1_src, doc_id="charter.pdf")
+        self.registry.register_document(v2_src, doc_id="charter.pdf")
+
+        # Re-open a fresh DocumentVersionRegistry pointing at the same SQLite + dir
+        reopened = DocumentVersionRegistry(db_path=db_path, versions_dir=versions_dir)
+        latest = reopened.get_latest_version("charter.pdf")
+        self.assertIsNotNone(latest)
+        self.assertEqual(latest["version"], 2)
+        self.assertEqual(len(reopened.list_versions("charter.pdf")), 2)
+        self.assertEqual(Path(reopened.get_version("charter.pdf", 1)["file_path"]).read_bytes(), b"%PDF-1.4\nv1\n")
+
 
 if __name__ == "__main__":
     unittest.main()

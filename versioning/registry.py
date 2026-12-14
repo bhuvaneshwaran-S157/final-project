@@ -38,6 +38,11 @@ def _sanitize_segment(value: str) -> str:
     return cleaned.strip("._") or "document"
 
 
+def _normalize_doc_id(value: str) -> str:
+    """Normalize a document ID consistently across read and write paths."""
+    return value.strip().lower()
+
+
 class DocumentVersionRegistry:
     """Manages immutable original document versions and their SQLite metadata."""
 
@@ -121,7 +126,7 @@ class DocumentVersionRegistry:
         if src_path.stat().st_size == 0:
             raise ValueError(f"'{resolved_name}' is empty (0 bytes).")
 
-        resolved_doc_id = (doc_id.strip() if doc_id else resolved_name.lower())
+        resolved_doc_id = _normalize_doc_id(doc_id if doc_id else resolved_name)
         if not resolved_doc_id:
             raise ValueError("doc_id cannot be empty.")
 
@@ -189,6 +194,7 @@ class DocumentVersionRegistry:
 
     def get_latest_version(self, doc_id: str) -> dict[str, Any] | None:
         """Return the latest version record for ``doc_id``, or None."""
+        norm_id = _normalize_doc_id(doc_id)
         with self._connect() as conn:
             row = conn.execute(
                 """
@@ -198,12 +204,13 @@ class DocumentVersionRegistry:
                 ORDER BY version DESC
                 LIMIT 1
                 """,
-                (doc_id,),
+                (norm_id,),
             ).fetchone()
         return self._row_to_dict(row) if row else None
 
     def get_version(self, doc_id: str, version: int) -> dict[str, Any] | None:
         """Return a specific version record for ``doc_id``, or None."""
+        norm_id = _normalize_doc_id(doc_id)
         with self._connect() as conn:
             row = conn.execute(
                 """
@@ -211,7 +218,7 @@ class DocumentVersionRegistry:
                 FROM document_versions
                 WHERE doc_id = ? AND version = ?
                 """,
-                (doc_id, version),
+                (norm_id, version),
             ).fetchone()
         return self._row_to_dict(row) if row else None
 
@@ -219,6 +226,7 @@ class DocumentVersionRegistry:
         """List all stored versions, optionally filtered by ``doc_id``."""
         with self._connect() as conn:
             if doc_id is not None:
+                norm_id = _normalize_doc_id(doc_id)
                 rows = conn.execute(
                     """
                     SELECT doc_id, version, filename, file_path, sha256_hash, uploaded_at
@@ -226,7 +234,7 @@ class DocumentVersionRegistry:
                     WHERE doc_id = ?
                     ORDER BY version ASC
                     """,
-                    (doc_id,),
+                    (norm_id,),
                 ).fetchall()
             else:
                 rows = conn.execute(

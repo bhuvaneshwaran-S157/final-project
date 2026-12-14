@@ -30,10 +30,18 @@ class VectorStore:
     """Persistent ChromaDB-backed vector store with local sentence-transformer embeddings."""
 
     def __init__(self):
-        self._embedder = SentenceTransformer(EMBEDDING_MODEL)
+        self._embedder = self._load_embedder()
         self._reranker = self._load_reranker()
         self._client = chromadb.PersistentClient(path=CHROMA_DB_PATH)
         self._collection = self._client.get_or_create_collection(COLLECTION_NAME)
+
+    @staticmethod
+    def _load_embedder() -> SentenceTransformer:
+        """Load the embedding model from local cache first to avoid offline hub warnings."""
+        try:
+            return SentenceTransformer(EMBEDDING_MODEL, local_files_only=True)
+        except Exception:
+            return SentenceTransformer(EMBEDDING_MODEL)
 
     def _load_reranker(self):
         """Load a local cross-encoder reranker when available on CPU.
@@ -53,18 +61,19 @@ class VectorStore:
 
         default_name = os.getenv("RERANK_MODEL_NAME", "cross-encoder/ms-marco-MiniLM-L-6-v2")
         try:
-            return CrossEncoder(default_name, device="cpu")
+            return CrossEncoder(default_name, device="cpu", local_files_only=True)
         except Exception:
             return None
 
     def _rerank_candidates(self, query: str, candidates: List[Dict]) -> List[Dict]:
         """Re-rank the top hybrid candidates with a local cross-encoder."""
-        if not candidates or self._reranker is None:
+        reranker = getattr(self, "_reranker", None)
+        if not candidates or reranker is None:
             return candidates
 
         pairs = [(query, c["text"]) for c in candidates]
         try:
-            scores = self._reranker.predict(pairs)
+            scores = reranker.predict(pairs)
             ranked = sorted(
                 zip(candidates, scores),
                 key=lambda item: float(item[1]),
@@ -175,8 +184,11 @@ class VectorStore:
         if not query or not query.strip():
             return []
 
+        limit = TOP_K if top_k is None else top_k
+        pool_k = max(15, limit)
+
         # Dense retrieval candidate pool
-        dense_k = min(15, len(all_ids))
+        dense_k = min(pool_k, len(all_ids))
 
         query_embedding = self._embedder.encode(query).tolist()
         dense_kwargs: Dict = {
@@ -207,7 +219,7 @@ class VectorStore:
                     range(len(all_ids)),
                     key=lambda idx: bm25_scores[idx],
                     reverse=True,
-                )[:15]
+                )[:pool_k]
                 lexical_ranks = {all_ids[idx]: rank for rank, idx in enumerate(lexical_order, start=1)}
 
         dense_ranks = {doc_id: rank for rank, doc_id in enumerate(dense_ids, start=1)}
@@ -247,10 +259,9 @@ class VectorStore:
                     "score": round(1 / (1 + dist), 4),
                 })
 
-        # Second-stage rerank: hybrid top 15 candidates -> top 4 most relevant.
-        candidate_hits = final_hits[:15]
+        # Second-stage rerank: hybrid top candidates -> top `limit` most relevant.
+        candidate_hits = final_hits[:pool_k]
         reranked_hits = self._rerank_candidates(query, candidate_hits)
-        limit = 4 if top_k is None else min(top_k, 4)
         return reranked_hits[:limit]
 
     def reset(self) -> None:

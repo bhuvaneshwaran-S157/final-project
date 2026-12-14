@@ -1,0 +1,145 @@
+{
+  "mode": "live_ollama",
+  "diff_engine": {
+    "metrics": {
+      "tp": 4,
+      "fp": 0,
+      "fn": 0,
+      "precision": 1.0,
+      "recall": 1.0,
+      "f1": 1.0
+    },
+    "summary": {
+      "added": 1,
+      "removed": 1,
+      "modified": 1,
+      "unchanged": 1,
+      "total_changes": 3
+    },
+    "latency_ms": 40.32
+  },
+  "conflict_detector": {
+    "metrics": {
+      "tp": 1,
+      "fp": 0,
+      "fn": 1,
+      "precision": 1.0,
+      "recall": 0.5,
+      "f1": 0.6667
+    },
+    "avg_latency_ms": 4332.85,
+    "cases": [
+      {
+        "case_id": "C1_positive_retention",
+        "expected": "conflict",
+        "predicted": "uncertain",
+        "latency_ms": 7251.86
+      },
+      {
+        "case_id": "C2_positive_password",
+        "expected": "conflict",
+        "predicted": "conflict",
+        "latency_ms": 4874.83
+      },
+      {
+        "case_id": "C3_negative_complementary",
+        "expected": "no_conflict",
+        "predicted": "no_conflict",
+        "latency_ms": 5161.97
+      },
+      {
+        "case_id": "C4_negative_unrelated",
+        "expected": "no_conflict",
+        "predicted": "no_conflict",
+        "latency_ms": 42.73
+      }
+    ]
+  },
+  "impact_analyzer": {
+    "metrics": {
+      "tp": 1,
+      "fp": 0,
+      "fn": 2,
+      "precision": 1.0,
+      "recall": 0.3333,
+      "f1": 0.5
+    },
+    "latency_ms": 15552.8,
+    "cases": [
+      {
+        "document": "t_high.docx",
+        "expected_level": "high",
+        "predicted_level": "high"
+      },
+      {
+        "document": "t_med.docx",
+        "expected_level": "medium",
+        "predicted_level": "uncertain"
+      },
+      {
+        "document": "t_low.docx",
+        "expected_level": "low",
+        "predicted_level": "uncertain"
+      },
+      {
+        "document": "t_none.docx",
+        "expected_level": "unaffected",
+        "predicted_level": "unaffected"
+      }
+    ]
+  },
+  "multimodal_rag_retrieval": {
+    "k": 4,
+    "num_queries": 20,
+    "total_ingest_ms": 11164.2,
+    "docs_ingested": [
+      {
+        "file": "D1_GreenLeaf_Sustainability_Report.pdf",
+        "chunks": 4,
+        "ingest_ms": 1503.59
+      },
+      {
+        "file": "D2_Northwind_Fleet_Maintenance_Policy.pdf",
+        "chunks": 4,
+        "ingest_ms": 1384.48
+      },
+      {
+        "file": "D3_Aurora_Health_Privacy_Guidelines.pdf",
+        "chunks": 3,
+        "ingest_ms": 1077.37
+      },
+      {
+        "file": "D4_Project_Phoenix_SRS.docx",
+        "chunks": 3,
+        "ingest_ms": 45.13
+      },
+      {
+        "file": "D5_Riverside_DataScience_Catalog.docx",
+        "chunks": 3,
+        "ingest_ms": 42.93
+      },
+      {
+        "file": "D6_Meridian_Bank_Fraud_Alert.png",
+        "chunks": 2,
+        "ingest_ms": 946.38
+      },
+      {
+        "file": "D7_CedarPoint_Safety_Rules.png",
+        "chunks": 2,
+        "ingest_ms": 892.98
+      },
+      {
+        "file": "D8_Amazon_Rainforest_Briefing.mp3",
+        "chunks": 7,
+        "ingest_ms": 5269.37
+      }
+    ],
+    "hit_rate_at_k": 1,
+    "precision_at_k": 0.5875,
+    "recall_at_k": 1.0,
+    "f1_at_k": 0.7233,
+    "mrr": 1.0,
+    "avg_search_ms": 12.35,
+    "p95_search_ms": 15.23
+  }
+}

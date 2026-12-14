@@ -24,6 +24,7 @@ import ollama
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from analysis.conflict_detector import (
+    _chat_json,
     _content_tokens,
     _default_ollama_client,
     _is_grounded_quote,
@@ -31,7 +32,6 @@ from analysis.conflict_detector import (
 )
 from analysis.diff_engine import (
     compare_documents,
-    compare_versions,
     extract_document_segments,
 )
 from config import OLLAMA_MODEL
@@ -102,18 +102,22 @@ def _build_impact_prompt(
         "You are a document change-impact analyst.\n"
         "A section in Document A changed. Determine whether Target Excerpt in Document B is affected.\n"
         "Classify into exactly one status:\n"
-        '- "affected": Target Excerpt references, depends on, or conflicts with the changed fact, policy, date, requirement, or entity.\n'
+        '- "affected": Target Excerpt references, depends on, or now conflicts with the changed fact, policy, SLA, date, threshold, requirement, tag, or entity.\n'
         '- "unaffected": Target Excerpt is unrelated or not impacted by this change.\n'
         '- "uncertain": Evidence is ambiguous or insufficient to determine impact.\n\n'
+        "Impact levels (when status is 'affected'):\n"
+        '- "high": Critical compliance, retention, security, or breaking policy mismatch.\n'
+        '- "medium": Operational, SLA, or process reference that now needs updating.\n'
+        '- "low": Minor identifier, tag, label, or terminology reference that needs updating.\n\n'
         "Rules:\n"
-        "1. Only report 'affected' if you can quote supporting evidence from BOTH the changed text and Target Excerpt.\n"
-        "2. Classify impact_level as 'high', 'medium', or 'low' when affected.\n"
+        "1. Only report 'affected' if you copy verbatim supporting quotes from BOTH Old/New text and Target Excerpt.\n"
+        "2. Copy 'source_evidence' word-for-word from Old or New text, and 'target_evidence' word-for-word from Target Excerpt (do not paraphrase).\n"
         "3. Respond ONLY with valid JSON having keys:\n"
         '   "status" ("affected" | "unaffected" | "uncertain"),\n'
         '   "impact_level" ("high" | "medium" | "low" | "none"),\n'
         '   "reason" (concise explanation),\n'
-        '   "source_evidence" (exact quote from Old or New text),\n'
-        '   "target_evidence" (exact quote from Target Excerpt).\n\n'
+        '   "source_evidence" (verbatim quote from Old or New text),\n'
+        '   "target_evidence" (verbatim quote from Target Excerpt).\n\n'
         f"Changed Document ({changed_doc_name}) — {change['change_type'].upper()}:\n"
         f"Old ({change.get('old_location') or 'n/a'}): {change.get('old_text') or '[none]'}\n"
         f"New ({change.get('new_location') or 'n/a'}): {change.get('new_text') or '[none]'}\n\n"
@@ -135,20 +139,36 @@ def _evaluate_impact_pair(
     active_model = model or OLLAMA_MODEL
 
     try:
-        response = client.chat(
-            model=active_model,
-            messages=[{"role": "user", "content": prompt}],
-        )
-        raw_content = response["message"]["content"]
-    except (httpx.ConnectError, ollama.ResponseError, Exception) as exc:
+        raw_content = _chat_json(client, active_model, prompt)
+    except httpx.ConnectError as exc:
         return {
             "status": "uncertain",
             "impact_level": "none",
             "change_type": change["change_type"],
             "changed_old_location": change.get("old_location"),
             "changed_new_location": change.get("new_location"),
+            "changed_old_line_number": change.get("old_line_number"),
+            "changed_new_line_number": change.get("new_line_number"),
             "target_document": target_doc_name,
             "target_location": target_seg["location"],
+            "target_line_number": target_seg.get("line_number"),
+            "reason": f"Ollama server unreachable: {exc}",
+            "source_evidence": _change_text(change),
+            "target_evidence": target_seg["text"],
+            "_connect_error": True,
+        }
+    except (ollama.ResponseError, Exception) as exc:
+        return {
+            "status": "uncertain",
+            "impact_level": "none",
+            "change_type": change["change_type"],
+            "changed_old_location": change.get("old_location"),
+            "changed_new_location": change.get("new_location"),
+            "changed_old_line_number": change.get("old_line_number"),
+            "changed_new_line_number": change.get("new_line_number"),
+            "target_document": target_doc_name,
+            "target_location": target_seg["location"],
+            "target_line_number": target_seg.get("line_number"),
             "reason": f"LLM evaluation unavailable: {exc}",
             "source_evidence": _change_text(change),
             "target_evidence": target_seg["text"],
@@ -162,8 +182,11 @@ def _evaluate_impact_pair(
             "change_type": change["change_type"],
             "changed_old_location": change.get("old_location"),
             "changed_new_location": change.get("new_location"),
+            "changed_old_line_number": change.get("old_line_number"),
+            "changed_new_line_number": change.get("new_line_number"),
             "target_document": target_doc_name,
             "target_location": target_seg["location"],
+            "target_line_number": target_seg.get("line_number"),
             "reason": "LLM returned unparseable output; marked uncertain.",
             "source_evidence": "",
             "target_evidence": "",
@@ -201,8 +224,11 @@ def _evaluate_impact_pair(
         "change_type": change["change_type"],
         "changed_old_location": change.get("old_location"),
         "changed_new_location": change.get("new_location"),
+        "changed_old_line_number": change.get("old_line_number"),
+        "changed_new_line_number": change.get("new_line_number"),
         "target_document": target_doc_name,
         "target_location": target_seg["location"],
+        "target_line_number": target_seg.get("line_number"),
         "reason": reason,
         "source_evidence": source_evidence,
         "target_evidence": target_evidence,
@@ -214,6 +240,7 @@ def analyze_change_impact(
     changed_new_path: str | Path,
     target_doc_paths: list[str | Path],
     changed_doc_name: str | None = None,
+    doc_names: dict[str, str] | None = None,
     model: str | None = None,
     llm_client: Any = None,
     min_overlap_score: float = 0.20,
@@ -224,7 +251,29 @@ def analyze_change_impact(
     new_path = Path(changed_new_path)
     doc_label = changed_doc_name or new_path.name
 
-    diff = compare_documents(old_path, new_path)
+    def _display_name(raw_p: str | Path) -> str:
+        p = Path(raw_p)
+        return (doc_names or {}).get(str(raw_p)) or (doc_names or {}).get(str(p)) or p.name
+
+    try:
+        diff = compare_documents(old_path, new_path)
+    except (FileNotFoundError, OSError, ValueError) as exc:
+        return {
+            "changed_document": doc_label,
+            "diff_summary": {"added": 0, "removed": 0, "modified": 0, "unchanged": 0, "total_changes": 0},
+            "affected_documents": [],
+            "uncertain_documents": [
+                {
+                    "document": _display_name(raw_t),
+                    "status": "uncertain",
+                    "reason": f"Could not compare changed document versions: {exc}",
+                    "findings": [],
+                }
+                for raw_t in target_doc_paths
+            ],
+            "unaffected_documents": [],
+        }
+
     actual_changes = [
         c for c in diff["changes"]
         if c["change_type"] in {"added", "removed", "modified"}
@@ -236,17 +285,37 @@ def analyze_change_impact(
             "diff_summary": diff["summary"],
             "affected_documents": [],
             "uncertain_documents": [],
-            "unaffected_documents": [Path(p).name for p in target_doc_paths],
+            "unaffected_documents": [_display_name(p) for p in target_doc_paths],
         }
 
     affected_documents: list[dict[str, Any]] = []
     uncertain_documents: list[dict[str, Any]] = []
     unaffected_documents: list[str] = []
+    llm_unreachable = False
 
     for raw_target in target_doc_paths:
         target_path = Path(raw_target)
-        target_name = target_path.name
-        target_segments = extract_document_segments(target_path)
+        target_name = _display_name(raw_target)
+
+        if llm_unreachable:
+            uncertain_documents.append({
+                "document": target_name,
+                "status": "uncertain",
+                "reason": "Ollama server unreachable; skipped remaining targets.",
+                "findings": [],
+            })
+            continue
+
+        try:
+            target_segments = extract_document_segments(target_path)
+        except (FileNotFoundError, OSError, ValueError) as exc:
+            uncertain_documents.append({
+                "document": target_name,
+                "status": "uncertain",
+                "reason": f"Could not read target document: {exc}",
+                "findings": [],
+            })
+            continue
 
         if not target_segments:
             uncertain_documents.append({
@@ -280,10 +349,15 @@ def analyze_change_impact(
                 model=model,
                 llm_client=llm_client,
             )
+            connect_failed = bool(verdict.pop("_connect_error", False))
             if verdict["status"] == "affected":
                 doc_affected.append(verdict)
             elif verdict["status"] == "uncertain":
                 doc_uncertain.append(verdict)
+
+            if connect_failed:
+                llm_unreachable = True
+                break
 
         if doc_affected:
             highest_level = max(
@@ -322,32 +396,43 @@ def analyze_version_impact(
     target_doc_ids: list[str] | None = None,
     model: str | None = None,
     llm_client: Any = None,
+    min_overlap_score: float = 0.20,
+    max_pairs_per_doc: int = 10,
 ) -> dict[str, Any]:
     """Run change impact analysis using registered versions from DocumentVersionRegistry."""
-    diff = compare_versions(registry, doc_id, old_version, new_version)
     old_rec = registry.get_version(doc_id, old_version)
-    new_rec = registry.get_version(doc_id, new_version)
+    if old_rec is None:
+        raise ValueError(f"Version {old_version} not found for doc_id '{doc_id}'.")
 
+    new_rec = registry.get_version(doc_id, new_version)
+    if new_rec is None:
+        raise ValueError(f"Version {new_version} not found for doc_id '{doc_id}'.")
+
+    norm_changed = doc_id.strip().lower()
     all_docs = registry.list_documents()
-    wanted = set(target_doc_ids) if target_doc_ids is not None else None
-    target_paths = [
-        d["file_path"]
-        for d in all_docs
-        if d["doc_id"] != doc_id and (wanted is None or d["doc_id"] in wanted)
+    wanted = {d.strip().lower() for d in target_doc_ids} if target_doc_ids is not None else None
+    target_docs = [
+        d for d in all_docs
+        if d["doc_id"].strip().lower() != norm_changed
+        and (wanted is None or d["doc_id"].strip().lower() in wanted)
     ]
+    target_paths = [d["file_path"] for d in target_docs]
+    doc_names = {d["file_path"]: d["filename"] for d in target_docs}
 
     report = analyze_change_impact(
         old_rec["file_path"],
         new_rec["file_path"],
         target_paths,
-        changed_doc_name=doc_id,
+        changed_doc_name=new_rec["filename"],
+        doc_names=doc_names,
         model=model,
         llm_client=llm_client,
+        min_overlap_score=min_overlap_score,
+        max_pairs_per_doc=max_pairs_per_doc,
     )
     return {
-        "doc_id": doc_id,
+        "doc_id": new_rec["doc_id"],
         "old_version": old_version,
         "new_version": new_version,
-        "diff_summary": diff["summary"],
-        **{k: v for k, v in report.items() if k != "diff_summary"},
+        **report,
     }

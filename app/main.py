@@ -5,6 +5,7 @@ Full Streamlit UI for the Offline Multimodal RAG system.
 Run with: streamlit run app/main.py
 """
 
+import hashlib
 import sys
 import tempfile
 import os
@@ -27,7 +28,14 @@ from ingestion.chunker import chunk_text
 from ingestion.audio_extractor import extract_audio
 from retrieval.vector_store import VectorStore
 from app.rag_pipeline import generate_answer
+from app.analysis_views import (
+    render_compare_tab,
+    render_conflicts_tab,
+    render_impact_tab,
+    render_versions_tab,
+)
 from tts_engine import synthesize_speech
+from versioning.registry import DocumentVersionRegistry, SUPPORTED_VERSIONED_EXTENSIONS
 
 # ---------------------------------------------------------------------------
 # Constants
@@ -55,6 +63,11 @@ def get_store() -> VectorStore:
     return VectorStore()
 
 
+@st.cache_resource
+def get_registry() -> DocumentVersionRegistry:
+    return DocumentVersionRegistry()
+
+
 def _list_ollama_models() -> list[str]:
     """Return locally available Ollama model names, or [] on connection error."""
     try:
@@ -77,6 +90,10 @@ def _init_state() -> None:
         "pending_voice_query": "",    # transcribed text awaiting confirmation
         "last_audio_bytes":    None,  # dedupe: skip re-transcribing same clip
         "scoped_source":       None,  # currently selected document scope
+        "processed_uploads":   set(), # (name, size, sha256) already processed in session
+        "diff_result":         None,
+        "conflict_result":     None,
+        "impact_result":       None,
     }
     for key, val in defaults.items():
         if key not in st.session_state:
@@ -87,9 +104,81 @@ def _init_state() -> None:
 # Ingestion helper — granular per-stage progress
 # ---------------------------------------------------------------------------
 
-def _ingest_uploaded_file(uploaded_file, store: VectorStore) -> tuple[int, str, str]:
+def process_uploaded_file_path(
+    tmp_path: str | Path,
+    original_name: str,
+    store: VectorStore,
+    registry: DocumentVersionRegistry | None = None,
+    stage_cb=None,
+) -> tuple[int, str, str, dict | None]:
+    """Validate, register version (for PDF/DOCX), extract, chunk, and index into ChromaDB.
+
+    Uses ``tmp_path`` directly before caller cleanup so no duplicate temp copy
+    or extraction is needed.
+
+    Returns:
+        (chunks_added, error_message, warning_message, version_record)
     """
-    Save → validate → extract → chunk → embed → store.
+    def _notify(msg: str) -> None:
+        if stage_cb is not None:
+            stage_cb(msg)
+
+    _notify("🔍 Validating file…")
+    try:
+        validate_file(str(tmp_path))
+    except (FileNotFoundError, ValueError) as exc:
+        raise ValueError(
+            str(exc).replace(Path(tmp_path).name, original_name)
+        ) from exc
+
+    version_record = None
+    ext = Path(original_name).suffix.lower()
+    if registry is not None and ext in SUPPORTED_VERSIONED_EXTENSIONS:
+        version_record = registry.register_document(tmp_path, filename=original_name)
+        existing_sources = {s["source"] for s in store.list_ingested_sources()}
+        if version_record["is_duplicate"] and original_name in existing_sources:
+            return 0, "", (
+                f"**{original_name}** (v{version_record['version']}) is already "
+                "registered and indexed — no duplicate chunks were added."
+            ), version_record
+
+    _notify("📄 Extracting text…")
+    pages = ingest_file(str(tmp_path))
+    if not pages:
+        raise ValueError(
+            f"No text could be extracted from **{original_name}**. "
+            "Check that the file is not blank, image-only without OCR support, "
+            "or in an unsupported format."
+        )
+
+    _notify(f"✂️ Chunking into segments… ({len(pages)} page/block(s) found)")
+    all_chunks: list[dict] = []
+    for page in pages:
+        meta = {**page["metadata"], "source": original_name}
+        all_chunks.extend(chunk_text(page["text"], meta))
+
+    _notify(f"🧠 Embedding and storing {len(all_chunks)} chunk(s)…")
+    if version_record is not None and version_record["version"] > 1:
+        store.remove_source(original_name)
+    added = store.store_chunks(all_chunks)
+
+    if added == 0:
+        return 0, "", (
+            f"**{original_name}** is already in the knowledge base — "
+            "no new chunks were added. To re-ingest with different settings, "
+            "reset the knowledge base first."
+        ), version_record
+
+    return added, "", "", version_record
+
+
+def _ingest_uploaded_file(
+    uploaded_file,
+    store: VectorStore,
+    registry: DocumentVersionRegistry | None = None,
+) -> tuple[int, str, str]:
+    """
+    Save → register version → validate → extract → chunk → embed → store.
 
     Returns:
         (chunks_added, error_message, warning_message)
@@ -104,46 +193,21 @@ def _ingest_uploaded_file(uploaded_file, store: VectorStore) -> tuple[int, str, 
         status = st.status(f"Processing **{uploaded_file.name}**…", expanded=True)
 
         with status:
-            # Stage 1 — validate
-            st.write("🔍 Validating file…")
-            try:
-                validate_file(tmp_path)
-            except (FileNotFoundError, ValueError) as exc:
-                raise ValueError(
-                    str(exc).replace(Path(tmp_path).name, uploaded_file.name)
-                ) from exc
-
-            # Stage 2 — extract text
-            st.write("📄 Extracting text…")
-            pages = ingest_file(tmp_path)
-            if not pages:
-                raise ValueError(
-                    f"No text could be extracted from **{uploaded_file.name}**. "
-                    "Check that the file is not blank, image-only without OCR support, "
-                    "or in an unsupported format."
-                )
-
-            # Stage 3 — chunk
-            st.write(f"✂️ Chunking into segments… ({len(pages)} page/block(s) found)")
-            all_chunks: list[dict] = []
-            for page in pages:
-                meta = {**page["metadata"], "source": uploaded_file.name}
-                all_chunks.extend(chunk_text(page["text"], meta))
-
-            # Stage 4 — embed & store
-            st.write(f"🧠 Embedding and storing {len(all_chunks)} chunk(s)…")
-            added = store.store_chunks(all_chunks)
-
-        if added == 0:
-            status.update(label=f"⚠️ **{uploaded_file.name}** — already in knowledge base", state="complete")
-            return 0, "", (
-                f"**{uploaded_file.name}** is already in the knowledge base — "
-                "no new chunks were added. To re-ingest with different settings, "
-                "reset the knowledge base first."
+            added, err, warn, version_rec = process_uploaded_file_path(
+                tmp_path,
+                uploaded_file.name,
+                store,
+                registry=registry,
+                stage_cb=st.write,
             )
 
+        if warn:
+            status.update(label=f"⚠️ **{uploaded_file.name}** — already in knowledge base", state="complete")
+            return 0, "", warn
+
+        ver_badge = f" (v{version_rec['version']})" if version_rec else ""
         status.update(
-            label=f"✅ **{uploaded_file.name}** — {added} chunk(s) stored",
+            label=f"✅ **{uploaded_file.name}**{ver_badge} — {added} chunk(s) stored",
             state="complete",
         )
         return added, "", ""
@@ -252,7 +316,10 @@ def _render_sidebar(store: VectorStore) -> None:
 # Upload panel
 # ---------------------------------------------------------------------------
 
-def _render_upload_panel(store: VectorStore) -> None:
+def _render_upload_panel(
+    store: VectorStore,
+    registry: DocumentVersionRegistry | None = None,
+) -> None:
     st.header("📂 Upload Documents")
 
     uploaded_files = st.file_uploader(
@@ -264,9 +331,20 @@ def _render_upload_panel(store: VectorStore) -> None:
 
     if uploaded_files:
         ingested_sources = {s["source"] for s in store.list_ingested_sources()}
-        new_files = [f for f in uploaded_files if f.name not in ingested_sources]
-        for uf in new_files:
-            added, err, warn = _ingest_uploaded_file(uf, store)
+        for uf in uploaded_files:
+            payload_hash = hashlib.sha256(uf.getvalue()).hexdigest()
+            upload_token = (uf.name, uf.size, payload_hash)
+            if upload_token in st.session_state.processed_uploads:
+                continue
+
+            ext = Path(uf.name).suffix.lower()
+            # Non-versioned formats (images/audio) keep existing filename-skip behavior
+            if ext not in SUPPORTED_VERSIONED_EXTENSIONS and uf.name in ingested_sources:
+                st.session_state.processed_uploads.add(upload_token)
+                continue
+
+            added, err, warn = _ingest_uploaded_file(uf, store, registry=registry)
+            st.session_state.processed_uploads.add(upload_token)
             if err:
                 st.error(
                     f"❌ **Could not ingest {uf.name}**\n\n{err}",
@@ -533,14 +611,37 @@ def main() -> None:
 
     _init_state()
     store = get_store()
+    registry = get_registry()
 
     _render_sidebar(store)
 
-    upload_col, ask_col = st.columns([1, 1], gap="large")
-    with upload_col:
-        _render_upload_panel(store)
-    with ask_col:
-        _render_ask_panel(store)
+    tab_chat, tab_versions, tab_compare, tab_conflicts, tab_impact = st.tabs([
+        "💬 Chat Assistant",
+        "🗂️ Versions",
+        "🔍 Compare Versions",
+        "⚠️ Conflict Detection",
+        "📈 Change Impact",
+    ])
+
+    with tab_chat:
+        upload_col, ask_col = st.columns([1, 1], gap="large")
+        with upload_col:
+            _render_upload_panel(store, registry=registry)
+        with ask_col:
+            _render_ask_panel(store)
+
+    with tab_versions:
+        render_versions_tab(registry)
+
+    with tab_compare:
+        render_compare_tab(registry)
+
+    with tab_conflicts:
+        render_conflicts_tab(registry, st.session_state.active_model)
+
+    with tab_impact:
+        render_impact_tab(registry, st.session_state.active_model)
 
 
-main()
+if __name__ == "__main__":
+    main()

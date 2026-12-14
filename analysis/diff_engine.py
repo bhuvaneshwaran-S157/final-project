@@ -10,6 +10,7 @@ page numbers for PDFs and paragraph/table references for DOCX.
 from __future__ import annotations
 
 import difflib
+import re
 import sys
 from pathlib import Path
 from typing import Any
@@ -21,11 +22,40 @@ from ingestion.ingest import _clean, _ocr_pdf_page
 from ingestion.pdf_extractor import extract_pdf
 
 SUPPORTED_DIFF_EXTENSIONS = {".pdf", ".docx"}
-_MODIFIED_SIMILARITY_THRESHOLD = 0.45
+_MODIFIED_SIMILARITY_THRESHOLD = 0.60
+_RELAXED_SIMILARITY_THRESHOLD = 0.45
+_MIN_CONTENT_OVERLAP = 0.30
+_STOPWORDS = {
+    "a", "an", "and", "are", "as", "at", "be", "by", "for", "from", "has",
+    "have", "in", "is", "it", "its", "of", "on", "or", "that", "the", "to",
+    "was", "were", "will", "with", "this", "these", "those",
+}
 
 
 def _normalize_for_match(text: str) -> str:
     return " ".join(text.split()).lower()
+
+
+def _content_tokens(text: str) -> set[str]:
+    return {
+        tok for tok in re.findall(r"[a-z0-9]+", text.lower())
+        if len(tok) > 1 and tok not in _STOPWORDS
+    }
+
+
+def _is_modified_pair(old_text: str, new_text: str, ratio: float, threshold: float) -> bool:
+    """Require strong character similarity or meaningful content-word overlap."""
+    if ratio >= max(threshold, _MODIFIED_SIMILARITY_THRESHOLD):
+        return True
+    if ratio < threshold:
+        return False
+    old_tokens = _content_tokens(old_text)
+    new_tokens = _content_tokens(new_text)
+    if not old_tokens or not new_tokens:
+        return False
+    shared = len(old_tokens & new_tokens)
+    overlap = shared / min(len(old_tokens), len(new_tokens))
+    return overlap >= _MIN_CONTENT_OVERLAP and shared >= 2
 
 
 def extract_document_segments(file_path: str | Path) -> list[dict[str, Any]]:
@@ -102,7 +132,7 @@ def _pair_replace_block(
         for ni, nseg in enumerate(new_block):
             nnorm = _normalize_for_match(nseg["text"])
             ratio = difflib.SequenceMatcher(None, onorm, nnorm).ratio()
-            if ratio >= similarity_threshold:
+            if _is_modified_pair(onorm, nnorm, ratio, similarity_threshold):
                 candidates.append((ratio, oi, ni))
 
     candidates.sort(key=lambda item: item[0], reverse=True)
@@ -120,6 +150,8 @@ def _pair_replace_block(
                 "change_type": "modified",
                 "old_location": oseg["location"],
                 "new_location": nseg["location"],
+                "old_line_number": oseg.get("line_number"),
+                "new_line_number": nseg.get("line_number"),
                 "old_content_type": oseg.get("content_type"),
                 "new_content_type": nseg.get("content_type"),
                 "old_text": oseg["text"],
@@ -131,6 +163,8 @@ def _pair_replace_block(
                 "change_type": "removed",
                 "old_location": oseg["location"],
                 "new_location": None,
+                "old_line_number": oseg.get("line_number"),
+                "new_line_number": None,
                 "old_content_type": oseg.get("content_type"),
                 "new_content_type": None,
                 "old_text": oseg["text"],
@@ -144,6 +178,8 @@ def _pair_replace_block(
                 "change_type": "added",
                 "old_location": None,
                 "new_location": nseg["location"],
+                "old_line_number": None,
+                "new_line_number": nseg.get("line_number"),
                 "old_content_type": None,
                 "new_content_type": nseg.get("content_type"),
                 "old_text": None,
@@ -157,7 +193,7 @@ def _pair_replace_block(
 def compare_segments(
     old_segments: list[dict[str, Any]],
     new_segments: list[dict[str, Any]],
-    similarity_threshold: float = _MODIFIED_SIMILARITY_THRESHOLD,
+    similarity_threshold: float = _RELAXED_SIMILARITY_THRESHOLD,
 ) -> dict[str, Any]:
     """Compare two lists of location-tagged segments."""
     old_keys = [_normalize_for_match(s["text"]) for s in old_segments]
@@ -175,6 +211,8 @@ def compare_segments(
                     "change_type": "unchanged",
                     "old_location": oseg["location"],
                     "new_location": nseg["location"],
+                    "old_line_number": oseg.get("line_number"),
+                    "new_line_number": nseg.get("line_number"),
                     "old_content_type": oseg.get("content_type"),
                     "new_content_type": nseg.get("content_type"),
                     "old_text": oseg["text"],
@@ -188,6 +226,8 @@ def compare_segments(
                     "change_type": "removed",
                     "old_location": oseg["location"],
                     "new_location": None,
+                    "old_line_number": oseg.get("line_number"),
+                    "new_line_number": None,
                     "old_content_type": oseg.get("content_type"),
                     "new_content_type": None,
                     "old_text": oseg["text"],
@@ -201,6 +241,8 @@ def compare_segments(
                     "change_type": "added",
                     "old_location": None,
                     "new_location": nseg["location"],
+                    "old_line_number": None,
+                    "new_line_number": nseg.get("line_number"),
                     "old_content_type": None,
                     "new_content_type": nseg.get("content_type"),
                     "old_text": None,
@@ -232,7 +274,7 @@ def compare_segments(
 def compare_documents(
     old_file_path: str | Path,
     new_file_path: str | Path,
-    similarity_threshold: float = _MODIFIED_SIMILARITY_THRESHOLD,
+    similarity_threshold: float = _RELAXED_SIMILARITY_THRESHOLD,
 ) -> dict[str, Any]:
     """Compare two PDF or DOCX files using extracted text."""
     old_path = Path(old_file_path)
@@ -254,7 +296,7 @@ def compare_versions(
     doc_id: str,
     old_version: int,
     new_version: int,
-    similarity_threshold: float = _MODIFIED_SIMILARITY_THRESHOLD,
+    similarity_threshold: float = _RELAXED_SIMILARITY_THRESHOLD,
 ) -> dict[str, Any]:
     """Compare two registered versions of a document from DocumentVersionRegistry."""
     old_rec = registry.get_version(doc_id, old_version)

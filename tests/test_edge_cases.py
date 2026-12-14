@@ -66,6 +66,7 @@ class TestHybridSearch:
             "distances": [[0.1, 0.4]],
         }
         store._collection = collection
+        store._reranker = None
 
         class FakeBM25:
             def __init__(self, documents):
@@ -319,6 +320,7 @@ class TestVectorStoreDuplicates:
         store._embedder = SentenceTransformer("all-MiniLM-L6-v2")
         store._client = chromadb.Client()
         store._collection = store._client.get_or_create_collection(f"test_{uuid.uuid4().hex}")
+        store._reranker = None
         return store
 
     def test_duplicate_chunks_not_stored_twice(self):
@@ -371,8 +373,15 @@ class TestRagPipelineBlankQuery:
         assert "Please enter a question" in result["answer"]
         assert result["sources"] == []
 
-    def test_empty_chunks_returns_no_info(self):
-        from app.rag_pipeline import generate_answer, _NO_INFO
-        result = generate_answer("What is photosynthesis?", [])
-        assert result["answer"] == _NO_INFO
+    def test_empty_chunks_uses_general_knowledge_fallback(self):
+        from app.rag_pipeline import generate_answer, _GENERAL_KNOWLEDGE_NOTE
+        fake_client = MagicMock()
+        fake_client.chat.return_value = {
+            "message": {
+                "content": f"Plants convert sunlight into energy. {_GENERAL_KNOWLEDGE_NOTE}"
+            }
+        }
+        with patch("app.rag_pipeline.ollama.Client", return_value=fake_client):
+            result = generate_answer("What is photosynthesis?", [])
+        assert _GENERAL_KNOWLEDGE_NOTE in result["answer"]
         assert result["sources"] == []

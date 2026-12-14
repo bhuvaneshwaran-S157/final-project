@@ -153,6 +153,22 @@ class TestDiffEngine(unittest.TestCase):
         self.assertEqual(diff["new_version"], 2)
         self.assertEqual(diff["summary"]["modified"], 1)
 
+    def test_unrelated_templated_clauses_are_removed_and_added_not_modified(self) -> None:
+        old_docx = self._make_docx("clauses_v1.docx", [
+            "Clause 1: Employees must badge in at reception.",
+            "Clause 3: Legacy fax line 555-0100 is active.",
+        ])
+        new_docx = self._make_docx("clauses_v2.docx", [
+            "Clause 1: Employees must badge in at reception.",
+            "Clause 4: Hardware MFA keys are mandatory.",
+        ])
+
+        diff = compare_documents(old_docx, new_docx)
+        self.assertEqual(diff["summary"]["unchanged"], 1)
+        self.assertEqual(diff["summary"]["modified"], 0)
+        self.assertEqual(diff["summary"]["removed"], 1)
+        self.assertEqual(diff["summary"]["added"], 1)
+
 
 if __name__ == "__main__":
     unittest.main()
